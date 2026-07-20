@@ -31,6 +31,12 @@ type fakeEmulator struct {
 	// would let those tests pass without proving anything.
 	wedged bool
 
+	// chatty models a machine producing output with nobody typing — a
+	// BASIC program printing to an empty room. Its traffic must not
+	// count as activity, or an abandoned session could keep itself
+	// alive forever.
+	chatty bool
+
 	mu      sync.Mutex
 	current *fakeMachine
 }
@@ -41,6 +47,10 @@ func newFakeEmulator() *fakeEmulator {
 
 func newWedgedEmulator() *fakeEmulator {
 	return &fakeEmulator{started: make(chan struct{}, 1), wedged: true}
+}
+
+func newChattyEmulator() *fakeEmulator {
+	return &fakeEmulator{started: make(chan struct{}, 1), chatty: true}
 }
 
 func (f *fakeEmulator) Start(ctx context.Context, stdin io.Reader, stdout io.Writer) (emulator.Machine, error) {
@@ -82,6 +92,20 @@ func (m *fakeMachine) run(stdin io.Reader, stdout io.Writer) {
 	if m.owner.wedged {
 		<-m.stop // nothing short of Terminate ends this one
 		return
+	}
+
+	if m.owner.chatty {
+		// Prints forever, reads nothing.
+		for {
+			select {
+			case <-m.stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			if _, err := stdout.Write([]byte("HELLO WORLD\r\n")); err != nil {
+				return
+			}
+		}
 	}
 
 	buf := make([]byte, 256)

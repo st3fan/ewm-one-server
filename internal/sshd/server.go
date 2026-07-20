@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/st3fan/ewm-one-server/internal/emulator"
+	"github.com/st3fan/ewm-one-server/internal/limits"
 )
 
 // Config describes one server. The zero value is not useful: HostKey and
@@ -28,6 +29,18 @@ type Config struct {
 	Emulator emulator.Emulator
 	// Log receives one line per session plus diagnostics.
 	Log *slog.Logger
+
+	// MaxSessions caps live sessions server-wide; MaxPerIP caps them per
+	// source address. Zero means unlimited, which is fine locally and
+	// wrong for anything reachable from the internet.
+	MaxSessions int
+	MaxPerIP    int
+
+	// IdleTimeout ends a session when nobody has typed for this long,
+	// SessionTimeout when it has simply gone on long enough. Zero
+	// disables either one.
+	IdleTimeout    time.Duration
+	SessionTimeout time.Duration
 }
 
 // Server accepts SSH connections and serves one machine per connection.
@@ -37,6 +50,7 @@ type Server struct {
 	log      *slog.Logger
 	listener net.Listener
 	conns    sync.WaitGroup
+	gate     *limits.Gate
 }
 
 // New builds a server. The SSH config admits everyone: this is a public
@@ -66,7 +80,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	sshCfg.AddHostKey(cfg.HostKey)
 
-	return &Server{cfg: cfg, ssh: sshCfg, log: log}, nil
+	return &Server{
+		cfg:  cfg,
+		ssh:  sshCfg,
+		log:  log,
+		gate: limits.New(cfg.MaxSessions, cfg.MaxPerIP),
+	}, nil
 }
 
 // Listen binds the server's address.
@@ -183,7 +202,7 @@ func (s *Server) handle(ctx context.Context, nconn net.Conn) {
 	// routes — cancels ctx, and cancelling ctx terminates the machine.
 	s.watchConnection(ctx, conn, cancel, log)
 
-	s.serveChannels(ctx, chans, log)
+	s.serveChannels(ctx, chans, nconn.RemoteAddr(), log)
 }
 
 // serveChannels admits one session channel and refuses everything else:
@@ -193,7 +212,7 @@ func (s *Server) handle(ctx context.Context, nconn net.Conn) {
 // opens a second channel is entitled to an answer, and if nobody is
 // reading `chans` it never gets one — it just hangs, which is a far
 // worse failure than a refusal.
-func (s *Server) serveChannels(ctx context.Context, chans <-chan ssh.NewChannel, log *slog.Logger) {
+func (s *Server) serveChannels(ctx context.Context, chans <-chan ssh.NewChannel, addr net.Addr, log *slog.Logger) {
 	var session sync.WaitGroup
 	defer session.Wait()
 
@@ -208,15 +227,41 @@ func (s *Server) serveChannels(ctx context.Context, chans <-chan ssh.NewChannel,
 			reject(newChan, ssh.ResourceShortage, "one machine per connection", log)
 			continue
 		}
+
+		// The gate is here, at channel open, rather than at accept: a
+		// channel rejection carries a reason string that ssh(1) prints,
+		// so a refused visitor is told why instead of watching the
+		// connection close for no stated reason.
+		release, err := s.gate.Acquire(remoteIP(log, addr))
+		if err != nil {
+			log.Info("session refused", "reason", err)
+			reject(newChan, ssh.ResourceShortage, err.Error(), log)
+			continue
+		}
 		served = true
 
 		channel, requests, err := newChan.Accept()
 		if err != nil {
 			log.Info("accepting channel", "error", err)
+			release()
 			continue
 		}
-		session.Go(func() { s.serveSession(ctx, channel, requests, log) })
+		session.Go(func() {
+			defer release()
+			s.serveSession(ctx, channel, requests, log)
+		})
 	}
+}
+
+// remoteIP is the per-visitor key for rate limiting: the address without
+// its port, so a visitor's many connections count together.
+func remoteIP(log *slog.Logger, addr net.Addr) string {
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		log.Debug("splitting remote address", "addr", addr.String(), "error", err)
+		return addr.String()
+	}
+	return host
 }
 
 func reject(newChan ssh.NewChannel, reason ssh.RejectionReason, msg string, log *slog.Logger) {

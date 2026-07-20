@@ -2,9 +2,11 @@ package sshd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -36,13 +38,34 @@ func (s *Server) serveSession(ctx context.Context, channel ssh.Channel, requests
 		return
 	}
 
-	machine, err := s.cfg.Emulator.Start(ctx, channel, channel)
+	// A session may not run forever, however well behaved: an abandoned
+	// one that keeps answering keepalives is still an abandoned one.
+	if s.cfg.SessionTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.SessionTimeout)
+		defer cancel()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// The emulator reads through a wrapper so the idle watchdog can see
+	// whether anyone is still typing.
+	input := newActivityReader(channel)
+
+	machine, err := s.cfg.Emulator.Start(ctx, input, channel)
 	if err != nil {
 		log.Error("starting emulator", "error", err)
-		fmt.Fprintf(channel.Stderr(), "the machine failed to start\r\n")
+		fmt.Fprint(channel.Stderr(), "the machine failed to start\r\n")
 		sendExitStatus(channel, 1, log)
 		return
 	}
+
+	// Atomic: the watchdog goroutine sets it, this one reads it.
+	var idle atomic.Bool
+	go watchIdle(ctx, input, s.cfg.IdleTimeout, func() {
+		idle.Store(true)
+		cancel()
+	})
 
 	// The machine dies with the connection, whichever ends first.
 	exited := make(chan int, 1)
@@ -52,6 +75,16 @@ func (s *Server) serveSession(ctx context.Context, channel ssh.Channel, requests
 	case code := <-exited:
 		sendExitStatus(channel, code, log)
 	case <-ctx.Done():
+		// Say why, when we know: a session that vanishes without
+		// explanation looks like a crash.
+		switch {
+		case idle.Load():
+			log.Info("session ended", "reason", "idle", "after", s.cfg.IdleTimeout)
+			fmt.Fprintf(channel, "\r\n[disconnected: idle for %s]\r\n", s.cfg.IdleTimeout)
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			log.Info("session ended", "reason", "time limit", "after", s.cfg.SessionTimeout)
+			fmt.Fprintf(channel, "\r\n[disconnected: sessions are limited to %s]\r\n", s.cfg.SessionTimeout)
+		}
 		machine.Terminate()
 		<-exited
 	}
