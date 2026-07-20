@@ -24,12 +24,23 @@ type fakeEmulator struct {
 	terminated atomic.Int32
 	machines   atomic.Int32
 
+	// wedged models the emulator that will not take the hint: it
+	// ignores its input entirely, including EOF. This is the only case
+	// where Terminate is what saves us, so it is what the drop tests
+	// run against — a well-behaved fake exits on EOF by itself and
+	// would let those tests pass without proving anything.
+	wedged bool
+
 	mu      sync.Mutex
 	current *fakeMachine
 }
 
 func newFakeEmulator() *fakeEmulator {
 	return &fakeEmulator{started: make(chan struct{}, 1)}
+}
+
+func newWedgedEmulator() *fakeEmulator {
+	return &fakeEmulator{started: make(chan struct{}, 1), wedged: true}
 }
 
 func (f *fakeEmulator) Start(ctx context.Context, stdin io.Reader, stdout io.Writer) (emulator.Machine, error) {
@@ -67,6 +78,12 @@ type fakeMachine struct {
 
 func (m *fakeMachine) run(stdin io.Reader, stdout io.Writer) {
 	defer close(m.done)
+
+	if m.owner.wedged {
+		<-m.stop // nothing short of Terminate ends this one
+		return
+	}
+
 	buf := make([]byte, 256)
 	for {
 		select {
@@ -97,8 +114,13 @@ func (m *fakeMachine) run(stdin io.Reader, stdout io.Writer) {
 	}
 }
 
+// Wait returns when the copy loop ends or when the machine is
+// terminated — a real process being killed stops reading too.
 func (m *fakeMachine) Wait() int {
-	<-m.done
+	select {
+	case <-m.done:
+	case <-m.stop:
+	}
 	return m.code
 }
 
@@ -109,9 +131,24 @@ func (m *fakeMachine) Terminate() {
 	})
 }
 
+// testSrv is a running server plus the cancel that stands in for
+// SIGTERM: cancelling the context passed to Serve is what terminates
+// every machine.
+type testSrv struct {
+	*Server
+	cancel context.CancelFunc
+}
+
 // testServer starts a server on a loopback port with a fake emulator and
 // returns it plus the address to dial.
 func testServer(t *testing.T, emu emulator.Emulator) (*Server, string) {
+	t.Helper()
+	srv, addr := testServerCtx(t, emu)
+	return srv.Server, addr
+}
+
+// testServerCtx is testServer with access to the shutdown path.
+func testServerCtx(t *testing.T, emu emulator.Emulator) (*testSrv, string) {
 	t.Helper()
 
 	hostKey, err := LoadOrGenerateHostKey(filepath.Join(t.TempDir(), "hostkey"))
@@ -143,7 +180,7 @@ func testServer(t *testing.T, emu emulator.Emulator) (*Server, string) {
 		server.Close()
 	})
 
-	return server, server.Addr().String()
+	return &testSrv{Server: server, cancel: cancel}, server.Addr().String()
 }
 
 // dial connects as a client would, with any username and no credentials.

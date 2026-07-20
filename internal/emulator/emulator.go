@@ -1,6 +1,7 @@
 package emulator
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
@@ -33,6 +34,9 @@ type Process struct {
 	// session — diagnostics in the display stream would look like the
 	// machine had gone mad.
 	Log *slog.Logger
+	// Grace is how long a machine gets between SIGTERM and SIGKILL.
+	// Zero means DefaultGrace.
+	Grace time.Duration
 }
 
 // Start launches the emulator with the session's streams as its
@@ -49,10 +53,13 @@ func (p *Process) Start(ctx context.Context, stdin io.Reader, stdout io.Writer) 
 	// died. WaitDelay is what stops Wait from hanging on it forever.
 	cmd.WaitDelay = 5 * time.Second
 
+	// Its own process group, so Terminate reaches anything it spawns.
+	setProcessGroup(cmd)
+
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return newProcessMachine(cmd, p.Log), nil
+	return newProcessMachine(cmd, cmp.Or(p.Grace, DefaultGrace), p.Log), nil
 }
 
 // logWriter turns the emulator's stderr into server log lines.

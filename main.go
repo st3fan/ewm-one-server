@@ -13,6 +13,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/st3fan/ewm-one-server/internal/emulator"
 	"github.com/st3fan/ewm-one-server/internal/sshd"
@@ -78,6 +81,26 @@ func run(log *slog.Logger, addr string, port int, hostKeyPath, command string) e
 		return err
 	}
 
+	// SIGINT/SIGTERM cancels the session context, which terminates every
+	// running machine, then Shutdown waits for them to actually go.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ctx) }()
+
 	log.Info("serving", "command", command, "hostkey", hostKeyPath, "version", version)
-	return server.Serve(context.Background())
+
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+		log.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	}
 }
+
+// shutdownGrace bounds how long a restart waits for sessions to end.
+const shutdownGrace = 10 * time.Second

@@ -36,6 +36,7 @@ type Server struct {
 	ssh      *ssh.ServerConfig
 	log      *slog.Logger
 	listener net.Listener
+	conns    sync.WaitGroup
 }
 
 // New builds a server. The SSH config admits everyone: this is a public
@@ -99,12 +100,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil // shutting down
 			}
 			return fmt.Errorf("accepting: %w", err)
 		}
-		go s.handle(ctx, conn)
+		s.conns.Go(func() { s.handle(ctx, conn) })
 	}
 }
 
@@ -114,6 +115,28 @@ func (s *Server) Close() error {
 		return nil
 	}
 	return s.listener.Close()
+}
+
+// Shutdown stops accepting and waits for sessions to end, which they do
+// promptly because cancelling the context passed to Serve terminates
+// every machine. It gives up waiting when ctx expires — a session must
+// never be able to hold the server open.
+func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.Close()
+
+	drained := make(chan struct{})
+	go func() {
+		s.conns.Wait()
+		close(drained)
+	}()
+
+	select {
+	case <-drained:
+		s.log.Info("all sessions ended")
+	case <-ctx.Done():
+		s.log.Warn("gave up waiting for sessions to end")
+	}
+	return err
 }
 
 // handshakeTimeout bounds an unauthenticated connection. Without it, a
@@ -126,6 +149,8 @@ const handshakeTimeout = 15 * time.Second
 func (s *Server) handle(ctx context.Context, nconn net.Conn) {
 	log := s.log.With("remote", nconn.RemoteAddr().String())
 	defer nconn.Close()
+
+	tuneTCP(nconn, log)
 
 	if err := nconn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		log.Debug("setting handshake deadline", "error", err)
@@ -153,6 +178,10 @@ func (s *Server) handle(ctx context.Context, nconn net.Conn) {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// From here on, the death of the connection — by any of its three
+	// routes — cancels ctx, and cancelling ctx terminates the machine.
+	s.watchConnection(ctx, conn, cancel, log)
 
 	s.serveChannels(ctx, chans, log)
 }
