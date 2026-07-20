@@ -8,6 +8,13 @@
 *.so
 *.dylib
 
+# The build output of `make build`
+/ewm-one-server
+
+# Host keys, if anyone runs the server from the checkout
+*_ed25519
+*_ed25519.pub
+
 # Test binary, built with `go test -c`
 *.test
 
